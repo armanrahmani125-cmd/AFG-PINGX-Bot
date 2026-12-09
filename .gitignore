@@ -1,0 +1,8 @@
+.env
+*.db
+*.sqlite3
+*.log
+__pycache__/
+*.pyc
+bot.py.before*
+bot_before*
