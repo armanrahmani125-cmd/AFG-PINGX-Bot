@@ -5,7 +5,7 @@ from pathlib import Path
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
-    ContextTypes
+    ContextTypes, MessageHandler, filters
 )
 from dotenv import load_dotenv
 
@@ -72,6 +72,29 @@ def setup_db():
                 UNIQUE(link_id)
             )
         """)
+
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS gift_codes (
+                code TEXT PRIMARY KEY,
+                url TEXT NOT NULL UNIQUE,
+                redeemed_by INTEGER UNIQUE,
+                redeemed_at TEXT
+            )
+        """)
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(gift_codes)")}
+
+        if "delivery_status" not in columns:
+            con.execute("""
+                ALTER TABLE gift_codes
+                ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'unknown'
+            """)
+
+        if "delivered_at" not in columns:
+            con.execute("""
+                ALTER TABLE gift_codes
+                ADD COLUMN delivered_at TEXT
+            """)
 
 
 def is_admin(user_id: int) -> bool:
@@ -549,8 +572,276 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/stock - موجودی\n"
         "/users - کاربران و تعداد تحویل\n"
             "/sentlinks - گزارش ارسال لینک‌ها\n"
+        "/addgift CODE LINK - ثبت کد هدیه\n"
+        "/giftstock - موجودی کدهای هدیه\n"
+        "/giftuser USER_ID - بررسی هدیه کاربر\n"
+        "/giftresend USER_ID - ارسال مجدد لینک هدیه\n"
         "/admin - راهنمای مدیریت"
     )
+
+
+async def addgift(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ دسترسی ندارید.")
+        return
+
+    if len(context.args) < 2:
+        await update.message.reply_text(
+            "روش استفاده:\n/addgift CODE https://your-gift-link"
+        )
+        return
+
+    code = context.args[0].strip().upper()
+    url = " ".join(context.args[1:]).strip()
+
+    if not code or not url.startswith(("https://", "http://")) or " " in url:
+        await update.message.reply_text("کد یا لینک معتبر نیست.")
+        return
+
+    try:
+        with db() as con:
+            con.execute(
+                "INSERT INTO gift_codes(code, url) VALUES (?, ?)",
+                (code, url)
+            )
+
+        await update.message.reply_text(
+            f"✅ کد هدیه {code} با لینک اختصاصی ثبت شد."
+        )
+
+    except sqlite3.IntegrityError:
+        await update.message.reply_text(
+            "⚠️ این کد یا این لینک قبلاً ثبت شده است."
+        )
+
+
+async def giftstock(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ دسترسی ندارید.")
+        return
+
+    with db() as con:
+        total = con.execute(
+            "SELECT COUNT(*) AS n FROM gift_codes"
+        ).fetchone()["n"]
+
+        used = con.execute(
+            "SELECT COUNT(*) AS n FROM gift_codes "
+            "WHERE redeemed_by IS NOT NULL"
+        ).fetchone()["n"]
+
+    await update.message.reply_text(
+        f"🎁 کدهای هدیه ثبت‌شده: {total}\n"
+        f"✅ استفاده‌شده: {used}\n"
+        f"📦 باقی‌مانده: {total - used}"
+    )
+
+
+
+async def giftuser(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ دسترسی ندارید.")
+        return
+
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "روش استفاده:\n/giftuser USER_ID"
+        )
+        return
+
+    user_id = int(context.args[0])
+
+    with db() as con:
+        gift = con.execute(
+            "SELECT code, redeemed_at, delivery_status, delivered_at "
+            "FROM gift_codes WHERE redeemed_by=?",
+            (user_id,)
+        ).fetchone()
+
+    if not gift:
+        await update.message.reply_text(
+            "این کاربر هنوز هدیه‌ای دریافت نکرده است."
+        )
+        return
+
+    await update.message.reply_text(
+        f"🎁 وضعیت هدیه کاربر\n"
+        f"شناسه کاربر: {user_id}\n"
+        f"کد: {gift['code']}\n"
+        f"زمان دریافت: {gift['redeemed_at'] or 'نامشخص'}\n"
+        f"وضعیت ارسال: {gift['delivery_status']}\n"
+        f"آخرین ارسال موفق: {gift['delivered_at'] or 'ثبت نشده'}"
+    )
+
+
+async def giftresend(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ دسترسی ندارید.")
+        return
+
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text(
+            "روش استفاده:\n/giftresend USER_ID"
+        )
+        return
+
+    user_id = int(context.args[0])
+
+    with db() as con:
+        gift = con.execute(
+            "SELECT code, url FROM gift_codes WHERE redeemed_by=?",
+            (user_id,)
+        ).fetchone()
+
+    if not gift:
+        await update.message.reply_text(
+            "❌ برای این کاربر هدیه ثبت‌شده‌ای پیدا نشد."
+        )
+        return
+
+    try:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(
+                "🎁 لینک هدیه اختصاصی شما:\n\n"
+                f"{gift['url']}\n\n"
+                "این لینک مربوط به هدیه قبلی شماست."
+            )
+        )
+    except Exception:
+        log.exception("Gift resend failed for user %s", user_id)
+        await update.message.reply_text(
+            "❌ ارسال مجدد ناموفق بود. ممکن است کاربر ربات را "
+            "شروع نکرده یا ربات را مسدود کرده باشد."
+        )
+        return
+
+    with db() as con:
+        con.execute(
+            "UPDATE gift_codes SET delivery_status='sent', "
+            "delivered_at=CURRENT_TIMESTAMP WHERE code=? AND redeemed_by=?",
+            (gift["code"], user_id)
+        )
+
+    await update.message.reply_text(
+        f"✅ لینک هدیه دوباره برای کاربر {user_id} ارسال شد."
+    )
+
+
+async def redeem_gift(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    message = update.message
+
+    if not user or not message:
+        return
+
+    if await check_channel_membership(context, user.id) is not True:
+        await show_join_prompt(message)
+        return
+
+    code = (message.text or "").strip().upper()
+
+    if not code:
+        return
+
+    con = db()
+
+    try:
+        con.execute("BEGIN IMMEDIATE")
+
+        gift = con.execute(
+            "SELECT code, url, redeemed_by FROM gift_codes WHERE code=?",
+            (code,)
+        ).fetchone()
+
+        # متن‌های عادی کاربران را به‌عنوان کد اشتباه اعلام نکن
+        if gift is None:
+            con.rollback()
+            return
+
+        previous = con.execute(
+            "SELECT code FROM gift_codes WHERE redeemed_by=? LIMIT 1",
+            (user.id,)
+        ).fetchone()
+
+        if previous:
+            con.rollback()
+            await message.reply_text(
+                "⚠️ شما قبلاً هدیه این کمپین را دریافت کرده‌اید. "
+                "هر کاربر فقط یک هدیه می‌تواند بگیرد."
+            )
+            return
+
+        if gift["redeemed_by"] is not None:
+            con.rollback()
+            await message.reply_text(
+                "❌ این کد قبلاً توسط شخص دیگری استفاده شده است."
+            )
+            return
+
+        changed = con.execute(
+            "UPDATE gift_codes SET redeemed_by=?, "
+            "redeemed_at=CURRENT_TIMESTAMP, "
+            "delivery_status='pending', delivered_at=NULL "
+            "WHERE code=? AND redeemed_by IS NULL",
+            (user.id, code)
+        ).rowcount
+
+        if changed != 1:
+            con.rollback()
+            await message.reply_text(
+                "❌ این کد همین حالا توسط شخص دیگری استفاده شد."
+            )
+            return
+
+        gift_url = gift["url"]
+        con.commit()
+
+    except Exception:
+        con.rollback()
+        log.exception("Gift code redemption failed")
+        await message.reply_text(
+            "⚠️ هنگام ثبت هدیه مشکلی پیش آمد. لطفاً با پشتیبانی تماس بگیرید."
+        )
+        return
+
+    finally:
+        con.close()
+
+    try:
+        await message.reply_text(
+            "🎉 تبریک! هدیه ۱ گیگابایتی شما با موفقیت فعال شد.\n\n"
+            f"🎁 لینک اختصاصی شما:\n{gift_url}"
+        )
+
+        with db() as con:
+            con.execute(
+                "UPDATE gift_codes SET delivery_status='sent', "
+                "delivered_at=CURRENT_TIMESTAMP WHERE code=? AND redeemed_by=?",
+                (code, user.id)
+            )
+
+    except Exception:
+        log.exception("Initial gift delivery failed for user %s", user.id)
+
+        try:
+            with db() as con:
+                con.execute(
+                    "UPDATE gift_codes SET delivery_status='failed' "
+                    "WHERE code=? AND redeemed_by=?",
+                    (code, user.id)
+                )
+        except Exception:
+            log.exception("Could not save failed gift delivery status")
+
+        try:
+            await message.reply_text(
+                "⚠️ هدیه شما ثبت شده، اما ارسال لینک با مشکل مواجه شد. "
+                "لطفاً با پشتیبانی تماس بگیرید."
+            )
+        except Exception:
+            log.exception("Could not notify user about gift delivery failure")
+
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -570,7 +861,12 @@ def main():
     app.add_handler(CommandHandler("stock", stock))
     app.add_handler(CommandHandler("users", users_command))
     app.add_handler(CommandHandler("sentlinks", sentlinks))
+    app.add_handler(CommandHandler("addgift", addgift))
+    app.add_handler(CommandHandler("giftstock", giftstock))
+    app.add_handler(CommandHandler("giftuser", giftuser))
+    app.add_handler(CommandHandler("giftresend", giftresend))
     app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, redeem_gift))
     app.add_error_handler(error_handler)
     log.info("AFG PINGX trial bot is starting")
     app.run_polling()
